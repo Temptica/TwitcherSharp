@@ -36,6 +36,11 @@ public static class CallableExtension
                 action.Invoke(userName, MapArgument<T>(info), args));
         }
 
+        internal static Callable FromTwitcherSharp<T>(Action<T, string> action) where T : RefCounted, ITwitcherSharp<T>
+        {
+            return Callable.From<GodotObject, string>((data, text) => action.Invoke(MapArgument<T>(data), text));
+        }
+
         internal static Callable FromTwitcherSharp<T>(Action<string, T, string[], float> action)
             where T : RefCounted, ITwitcherSharp<T>
         {

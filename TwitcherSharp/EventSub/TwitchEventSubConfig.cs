@@ -99,8 +99,13 @@ public partial class TwitchEventSubConfig() : RefCounted, ITwitcherSharp<TwitchE
     /// <summary> Releases the twitcher object this config was mapped from. </summary>
     protected override void Dispose(bool disposing)
     {
-        // Only when disposed explicitly: when finalized, the Variant is finalized on its own.
-        if (disposing) _data.Dispose();
+        // Only when disposed explicitly: when finalized, the Variant is finalized on its own. Godot disposes this
+        // again once the native object is freed, so the Variant is only disposed once.
+        if (disposing)
+        {
+            _data.Dispose();
+            _data = default;
+        }
         base.Dispose(disposing);
     }
 }

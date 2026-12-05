@@ -37,6 +37,15 @@ public partial class TwitchEventSub : RefCounted, ITwitcherSharpSingleton<Twitch
     [Signal]
     public delegate void MessageReceivedEventHandler(Variant message);
 
+    [Signal]
+    public delegate void SubscriptionCreatedEventHandler(TwitchEventSubConfig subscription);
+
+    /// <summary>
+    /// A subscription couldn't be established at Twitch. The reason is readable for users.
+    /// </summary>
+    [Signal]
+    public delegate void SubscriptionFailedEventHandler(TwitchEventSubConfig subscription, string reason);
+
     /// <summary>
     /// Propergated call from twitch service
     /// </summary>
@@ -89,10 +98,23 @@ public partial class TwitchEventSub : RefCounted, ITwitcherSharpSingleton<Twitch
 
     public List<TwitchEventSubConfig> GetSubscriptions() => _data!.CallList<TwitchEventSubConfig>("get_subscriptions");
 
+    private void ConnectSignals()
+    {
+        _data!.Connect("session_id_received", Callable.From<string>(EmitSignalSessionIdReceived));
+        _data.Connect("event", Callable.From<string, Dictionary>(EmitSignalEvent));
+        _data.Connect("events_revoked", Callable.From<string, string>(EmitSignalEventsRevoked));
+        _data.Connect("message_received", Callable.From<Variant>(EmitSignalMessageReceived));
+        _data.Connect("subscription_created",
+            Callable.FromTwitcherSharp<TwitchEventSubConfig>(EmitSignalSubscriptionCreated));
+        _data.Connect("subscription_failed",
+            Callable.FromTwitcherSharp<TwitchEventSubConfig>(EmitSignalSubscriptionFailed));
+    }
+
     public static TwitchEventSub? FromObject(GodotObject? data)
     {
         if (data == null) return null;
         var eventSub = new TwitchEventSub { _data = data };
+        eventSub.ConnectSignals();
         Instance = eventSub;
         return eventSub;
     }
@@ -101,7 +123,8 @@ public partial class TwitchEventSub : RefCounted, ITwitcherSharpSingleton<Twitch
     {
         if (_data is not null) return _data;
 
-        _data = InteropExtension.NewObject("res://addons/twitcher/eventsub/twitch_eventsub.gd");
+        _data = InteropExtension.NewObject(ScriptPath);
+        ConnectSignals();
         return _data;
     }
 
