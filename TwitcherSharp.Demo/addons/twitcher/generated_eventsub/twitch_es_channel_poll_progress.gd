@@ -69,7 +69,7 @@ class Event extends TwitchData:
 			track_data(&"title", val)
 	
 	## An array of choices for the poll. Includes vote counts.
-	@export var choices: TwitchESChoices:
+	@export var choices: Array[TwitchESChoices]:
 		set(val):
 			choices = val
 			track_data(&"choices", val)
@@ -81,7 +81,7 @@ class Event extends TwitchData:
 			track_data(&"bits_voting", val)
 	
 	## The Channel Points voting settings for the poll.
-	@export var channel_points_voting: int:
+	@export var channel_points_voting: TwitchESChannelPointsVoting:
 		set(val):
 			channel_points_voting = val
 			track_data(&"channel_points_voting", val)
@@ -119,11 +119,12 @@ class Event extends TwitchData:
 		if d.get("title", null) != null:
 			result.title = d["title"]
 		if d.get("choices", null) != null:
-			result.choices = TwitchESChoices.from_json(d["choices"])
+			for value in d["choices"]:
+				result.choices.append(TwitchESChoices.from_json(value))
 		if d.get("bits_voting", null) != null:
 			result.bits_voting = TwitchESBitsVoting.from_json(d["bits_voting"])
 		if d.get("channel_points_voting", null) != null:
-			result.channel_points_voting = d["channel_points_voting"]
+			result.channel_points_voting = TwitchESChannelPointsVoting.from_json(d["channel_points_voting"])
 		if d.get("started_at", null) != null:
 			result.started_at = d["started_at"]
 		if d.get("ends_at", null) != null:

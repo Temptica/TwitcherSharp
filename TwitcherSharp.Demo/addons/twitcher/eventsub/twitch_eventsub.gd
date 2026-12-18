@@ -5,7 +5,16 @@ extends Twitcher
 ## Handles the evensub part of twitch. Returns the event data when receives it.
 class_name TwitchEventsub
 
-static var _log: TwitchLogger = TwitchLogger.new("TwitchEventsub")
+## Twitch promises a frame at least every keepalive_timeout_seconds. This much longer silence
+## counts as a dead connection, the extra covers slow networks and long frames.
+const KEEPALIVE_GRACE: float = 1.5
+## Lower bound of the keepalive timeout in seconds, in case Twitch announces an unusable one.
+const MIN_KEEPALIVE_TIMEOUT_SECONDS: int = 10
+## The clients run before the eventsub, so everything that arrived is read before the watchdog
+## looks at the clock. Otherwise a long frame would look like silence.
+const CLIENT_PROCESS_PRIORITY: int = -1
+
+static var _log: TwitchLogger = TwitchLogger.new(&"TwitchEventsub")
 
 static var instance: TwitchEventsub
 
@@ -48,22 +57,25 @@ class Session extends RefCounted:
 
 ## A specific event received from eventsub
 class Event extends RefCounted:
+	# Resolved by type *and* version: channel.moderate, automod.message.hold and friends exist at
+	# more than one version under the same type string, and they carry different payloads.
 	var type: TwitchEventsubDefinition:
-		get(): return TwitchEventsubDefinition.BY_NAME[message.payload.subscription.type]
+		get(): return TwitchEventsubDefinition.get_definition(
+			message.payload.subscription.type, message.payload.subscription.version)
 	var data: Dictionary:
 		get(): return message.payload.event
 	var message: TwitchNotificationMessage
 
 	var typed_data: Variant:
-		get():
-			if "Event" in type.response_script:
-				return type.response_script.Event.from_json(data)
-			else:
-				return type.response_script.EventV2.from_json(data)
+		get(): return type.parse_event(data)
 
 
 	func _init(notification_message: TwitchNotificationMessage) -> void:
 		message = notification_message
+	
+	
+	func get_condition() -> Dictionary:
+		return message.payload.subscription.condition
 
 
 ## Will be send as soon as the websocket connection is up and running you can use it to subscribe to events
@@ -82,6 +94,12 @@ signal events_revoked(type: StringName, status: String)
 ## Called when any eventsub message is received for low level access
 signal message_received(message: Variant)
 
+## Called when a subscription got established at Twitch.
+signal subscription_created(subscription: TwitchEventsubConfig)
+
+## Called when a subscription couldn't be established at Twitch. Reason contains a readable message.
+signal subscription_failed(subscription: TwitchEventsubConfig, reason: String)
+
 
 ## The api used to create the subscriptions (Can be empty will automatically look for first [TwitchAPI] in the
 ## scene tree)
@@ -89,13 +107,26 @@ signal message_received(message: Variant)
 ## All subscriptions this eventsub should subscribe to
 @export var _subscriptions: Array[TwitchEventsubConfig] = []
 ## Live twitch server you don't need to touch it except you want to implement a proxy in between for example
-@export var eventsub_live_server_url: String = "wss://eventsub.wss.twitch.tv/ws"
+@export var eventsub_live_server_url: String = "wss://eventsub.wss.twitch.tv/ws":
+	set(val):
+		eventsub_live_server_url = val
+		# Exported values are assigned after _init, the client has to follow them.
+		if _client != null:
+			_client.connection_url = val
 ## Test server in combination of TwitchCLI
-@export var eventsub_test_server_url: String = "ws://127.0.0.1:8080/ws"
+@export var eventsub_test_server_url: String = "ws://127.0.0.1:8080/ws":
+	set(val):
+		eventsub_test_server_url = val
+		if _test_client != null:
+			_test_client.connection_url = val
 ## Enables the test server usage
 @export var use_test_server: bool
 ## Ignores messages that are older than this value. Twitch can send messages multiple time.
-@export var ignore_message_eventsub_in_seconds: int = 600
+@export var ignore_message_eventsub_in_seconds: int = 600:
+	set(val):
+		ignore_message_eventsub_in_seconds = val
+		if _seen_messages != null:
+			_seen_messages.window_msec = val * 1000
 
 var _client: WebsocketClient = WebsocketClient.new()
 var _test_client : WebsocketClient = WebsocketClient.new()
@@ -104,9 +135,15 @@ var _test_client : WebsocketClient = WebsocketClient.new()
 var _swap_over_client : WebsocketClient
 
 var session: Session
-## Holds the messages that was processed already.
-## Key: MessageID  Value: Timestamp
-var eventsub_messages: Dictionary = {}
+## Ids of the messages that got processed recently, to drop the duplicates Twitch sends.
+var _seen_messages: TwitchSeenMessages = TwitchSeenMessages.new(
+		ignore_message_eventsub_in_seconds * 1000)
+## A copy of the messages that got processed recently.
+## Key: message id, Value: [method Time.get_ticks_msec] when it got processed.
+## @deprecated: Read-only copy, it was a live dictionary of Twitch timestamps before.
+var eventsub_messages: Dictionary:
+	get(): return _seen_messages.to_dictionary()
+## [method Time.get_ticks_msec] of the last frame of the session, 0 while there is none.
 var last_keepalive: int
 var is_open: bool:
 	get(): return _client.is_open
@@ -133,11 +170,9 @@ class SubscriptionAction extends RefCounted:
 
 func _init() -> void:
 	_client.connection_url = eventsub_live_server_url
-	_client.message_received.connect(_data_received)
-	_client.connection_established.connect(_on_connection_established)
-	_client.connection_closed.connect(_on_connection_closed)
+	_watch_client(_client)
 	_test_client.connection_url = eventsub_test_server_url
-	_test_client.message_received.connect(_data_received)
+	_test_client.message_received.connect(_data_received.bind(_test_client))
 
 
 func _ready() -> void:
@@ -154,7 +189,25 @@ func _enter_tree() -> void:
 
 
 func _exit_tree() -> void:
+	# The clients drop their sockets outside the tree and reconnect once they are back, the
+	# session of the dropped socket is gone either way.
+	session = null
+	last_keepalive = 0
+	_discard_pending_handover()
 	if instance == self: instance = null
+
+
+func _process(_delta: float) -> void:
+	_check_keepalive(Time.get_ticks_msec())
+
+
+func _notification(what: int) -> void:
+	# Clients are created in _init but only become children in _ready.
+	if what == NOTIFICATION_PREDELETE:
+		# Variant, a client that got freed already can't be assigned to a typed variable.
+		for client: Variant in [_client, _test_client]:
+			if is_instance_valid(client) and client.get_parent() == null:
+				client.free()
 
 
 ## Propergated call from twitch service
@@ -165,7 +218,8 @@ func do_setup() -> void:
 
 ## Propergated call from twitch service
 func do_unsetup() -> void:
-	for subscription in _subscriptions:
+	# unsubscribe() erases from the list, iterate a copy to reach every entry.
+	for subscription: TwitchEventsubConfig in _subscriptions.duplicate():
 		unsubscribe(subscription)
 	close_connection()
 	_log.i("Eventsub unsetup")
@@ -196,11 +250,21 @@ func _on_connection_established() -> void:
 	_execute_action_stack()
 
 
-func _on_connection_closed() -> void:
+func _on_connection_closed(source: WebsocketClient) -> void:
+	if source == _swap_over_client:
+		_log.i("Handover connection closed before it took over, staying on the current one.")
+		_discard_pending_handover()
+		return
+	# A client that got replaced by a handover closes on its own, its session is already gone.
+	if source != _client:
+		return
 	session = null
+	last_keepalive = 0
+	_discard_pending_handover()
 
 
 func open_connection() -> void:
+	_should_connect = true
 	if _client.is_closed:
 		_client.open_connection()
 	if _test_client.is_closed && use_test_server:
@@ -208,10 +272,12 @@ func open_connection() -> void:
 
 
 func close_connection() -> void:
-	if not _client.is_closed:
-		_client.close()
-	if not _test_client.is_closed:
-		_test_client.close()
+	_should_connect = false
+	last_keepalive = 0
+	# Closed clients get closed again too, that cancels a reconnect they are waiting for.
+	_client.close()
+	_test_client.close()
+	_discard_pending_handover()
 
 
 ## Add a new subscription
@@ -275,7 +341,7 @@ func _add_action(sub: TwitchEventsubConfig, subscribe: bool) -> void:
 func _subscribe(subscription: TwitchEventsubConfig) -> String:
 	var event_name: StringName = subscription.definition.value
 	var version: StringName = subscription.definition.version
-	var conditions: Dictionary = subscription.condition
+	var conditions: Dictionary = subscription.get_conditions()
 
 	var data : TwitchCreateEventSubSubscription.Body = TwitchCreateEventSubSubscription.Body.new()
 	var transport : TwitchCreateEventSubSubscription.BodyTransport = TwitchCreateEventSubSubscription.BodyTransport.new()
@@ -291,24 +357,32 @@ func _subscribe(subscription: TwitchEventsubConfig) -> String:
 	var eventsub_response = await api.create_eventsub_subscription(data)
 
 	if eventsub_response.response.response_code == 401:
-		_log.e("Subscription failed for '%s': Missing authentication for eventsub. The token got not authenticated yet. Please login!" % data.type)
+		var reason: String = "Missing authentication for eventsub. The token got not authenticated yet. Please login!"
+		_log.e("Subscription failed for '%s': %s" % [data.type, reason])
+		subscription_failed.emit(subscription, reason)
 		_client.close(3000, "Missing Authentication")
 		return ""
 	elif eventsub_response.response.response_code == 403:
-		_log.e("Subscription failed for '%s': The token is missing proper scopes. [url='%s']Please check documentation[/url]!" % [data.type, subscription.definition.documentation_link])
+		var reason: String = "The token is missing proper scopes. [url='%s']Please check documentation[/url]!" % subscription.definition.documentation_link
+		_log.e("Subscription failed for '%s': %s" % [data.type, reason])
 		_log.d(eventsub_response.response.response_data.get_string_from_utf8())
+		subscription_failed.emit(subscription, reason)
 		_client.close(3003, "Missing Authorization")
 		return ""
 	if eventsub_response.response.response_code < 200 || eventsub_response.response.response_code >= 300:
-		_log.e("Subscription failed for '%s'. Unknown error %s: %s" % [data.type, eventsub_response.response.response_code, eventsub_response.response.response_data.get_string_from_utf8()])
+		var reason: String = "Unknown error %s: %s" % [eventsub_response.response.response_code, eventsub_response.response.response_data.get_string_from_utf8()]
+		_log.e("Subscription failed for '%s'. %s" % [data.type, reason])
+		subscription_failed.emit(subscription, reason)
 		return ""
 	elif eventsub_response.response.response_data.is_empty():
+		subscription_failed.emit(subscription, "Twitch responded without any subscription data.")
 		return ""
 	_log.i("Now listening to '%s' events." % data.type)
 
 	var result = JSON.parse_string(eventsub_response.response.response_data.get_string_from_utf8())
 	var subscription_id = result.data[0].id
 	subscription.id = subscription_id
+	subscription_created.emit(subscription)
 	return subscription_id
 
 
@@ -318,7 +392,19 @@ func _unsubscribe(subscription: TwitchEventsubConfig) -> bool:
 	return response.error || response.response_code != 200
 
 
-func _data_received(data : PackedByteArray) -> void:
+## Connects the signals of a client that carries the session, [param client] is bound to tell
+## the clients apart.
+func _watch_client(client: WebsocketClient) -> void:
+	client.process_priority = CLIENT_PROCESS_PRIORITY
+	client.message_received.connect(_data_received.bind(client))
+	client.connection_established.connect(_on_connection_established)
+	client.connection_closed.connect(_on_connection_closed.bind(client))
+
+
+func _data_received(data : PackedByteArray, source: WebsocketClient) -> void:
+	# Frames of a client that got replaced by a handover can still arrive, they're stale.
+	if source != _client and source != _swap_over_client and source != _test_client:
+		return
 	var message_str : String = data.get_string_from_utf8()
 	var message_json : Dictionary = JSON.parse_string(message_str)
 	if not message_json.has("metadata"):
@@ -329,14 +415,20 @@ func _data_received(data : PackedByteArray) -> void:
 	var timestamp_str: String = metadata.message_timestamp
 	var timestamp: int = Time.get_unix_time_from_datetime_string(timestamp_str)
 
-	if(_message_got_processed(id) || _message_is_to_old(timestamp)):
-		return
-
-	eventsub_messages[id] = timestamp
+	# Every frame proves that the connection is alive, a duplicate or an outdated one too.
 	last_keepalive = Time.get_ticks_msec()
+	if _message_is_to_old(timestamp):
+		return
+	if not _seen_messages.remember(id, Time.get_ticks_msec()):
+		return
 
 	match metadata.message_type:
 		"session_welcome":
+			# During a handover only the welcome of the new connection counts.
+			if _swap_over_process and source != _swap_over_client:
+				return
+			if source == _swap_over_client:
+				_complete_handover()
 			var welcome_message: TwitchWelcomeMessage = TwitchWelcomeMessage.new(message_json)
 			session = welcome_message.payload.session
 			session_id_received.emit(session.id)
@@ -362,39 +454,71 @@ func _data_received(data : PackedByteArray) -> void:
 			event.emit(notification_message.payload.subscription.type,
 				notification_message.payload.event)
 			event_received.emit(Event.new(notification_message))
-	_cleanup()
 
 
-func _handle_reconnect(reconnect_message: TwitchReconnectMessage):
+## Reconnects when the session went silent for longer than Twitch's keepalive promise. A socket
+## can stay open on our side long after the connection died, nothing else would notice.
+func _check_keepalive(now_msec: int) -> void:
+	if not _should_connect or session == null or last_keepalive <= 0:
+		return
+	if not _client.is_open or not _keepalive_timed_out(now_msec):
+		return
+	_log.e("No frame from Twitch for %s ms, reconnecting." % (now_msec - last_keepalive))
+	session = null
+	last_keepalive = 0
+	_discard_pending_handover()
+	# The peer stopped answering, a close handshake would never finish.
+	_client.abort()
+	_client.auto_reconnect = true
+
+
+func _keepalive_timed_out(now_msec: int) -> bool:
+	var timeout_seconds: int = maxi(
+			MIN_KEEPALIVE_TIMEOUT_SECONDS, session.keepalive_timeout_seconds)
+	return now_msec - last_keepalive > timeout_seconds * 1000 * KEEPALIVE_GRACE
+
+
+## Opens the connection Twitch asked to move to. The current one keeps running until the new one
+## got its welcome, see [method _complete_handover].
+func _handle_reconnect(reconnect_message: TwitchReconnectMessage) -> void:
+	if _swap_over_process:
+		_log.d("Ignored reconnect, a handover is already running.")
+		return
 	_log.i("Session is forced to reconnect")
 	_swap_over_process = true
-	var reconnect_url = reconnect_message.payload.session.reconnect_url
+	var reconnect_url: String = reconnect_message.payload.session.reconnect_url
 	_swap_over_client = WebsocketClient.new()
-	_swap_over_client.message_received.connect(_data_received)
-	_swap_over_client.connection_established.connect(_on_connection_established)
+	_swap_over_client.name = "Websocket Client Handover"
 	_swap_over_client.connection_url = reconnect_url
-	add_child(_swap_over_client)
+	_swap_over_client.reconnect_base_delay = _client.reconnect_base_delay
+	_swap_over_client.max_reconnect_delay = _client.max_reconnect_delay
+	_watch_client(_swap_over_client)
+	add_child(_swap_over_client, true)
 	_swap_over_client.open_connection()
-	await session_id_received
-	_client.close(1000, "Closed cause of reconnect.")
-	remove_child(_client)
+
+
+## Makes the handover connection the current one once it received its welcome.
+func _complete_handover() -> void:
+	var old_client: WebsocketClient = _client
 	_client = _swap_over_client
 	_swap_over_client = null
 	_swap_over_process = false
-	_log.i("Session reconnected on %s" % reconnect_url)
+	_log.i("Session reconnected on %s" % _client.connection_url)
+	# The reconnect URL belongs to this one session, later reconnects start at the live server.
+	_client.connection_url = eventsub_live_server_url
+	old_client.close(1000, "Closed cause of reconnect.")
+	old_client.queue_free()
 
 
-## Cleanup old messages that won't be processed anymore cause of time to prevent a
-## memory problem on long runinng applications.
-func _cleanup() -> void:
-	for message_id in eventsub_messages.keys():
-		var timestamp = eventsub_messages[message_id]
-		if _message_is_to_old(timestamp):
-			eventsub_messages.erase(message_id)
-
-
-func _message_got_processed(message_id: String) -> bool:
-	return eventsub_messages.has(message_id)
+## Drops a handover that didn't complete. The current connection stays in charge.
+func _discard_pending_handover() -> void:
+	_swap_over_process = false
+	if _swap_over_client == null:
+		return
+	var pending: WebsocketClient = _swap_over_client
+	_swap_over_client = null
+	pending.close()
+	pending.queue_free()
 
 
 func _message_is_to_old(timestamp: int) -> bool:

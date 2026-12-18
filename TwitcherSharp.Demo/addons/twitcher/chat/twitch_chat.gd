@@ -5,7 +5,7 @@ extends Twitcher
 ## Grants access to read and write to a chat
 class_name TwitchChat
 
-static var _log: TwitchLogger = TwitchLogger.new("TwitchChat")
+static var _log: TwitchLogger = TwitchLogger.new(&"TwitchChat")
 
 static var instance: TwitchChat
 
@@ -37,6 +37,11 @@ func _ready() -> void:
 	if media_loader == null: media_loader = TwitchMediaLoader.instance
 	if api == null: api = TwitchAPI.instance
 	if eventsub == null: eventsub = TwitchEventsub.instance
+
+	if eventsub == null:
+		_log.e("Eventsub missing can't connect TwitchChat!")
+		return
+
 	eventsub.event.connect(_on_event_received)
 	if not Engine.is_editor_hint() && subscribe_on_ready:
 		subscribe()
@@ -98,10 +103,12 @@ func send_message(message: String, reply_parent_message_id: String = "") -> Arra
 		message_body.reply_parent_message_id = reply_parent_message_id
 
 	var response: TwitchSendChatMessage.Response = await api.send_chat_message(message_body)
-	if _log.enabled:
+	if _log.wants(LogfamiLevel.Severity.WARN):
 		for message_data: TwitchSendChatMessage.ResponseData in response.data:
 			if not message_data.is_sent:
-				_log.w(message_data.drop_reason)
+				_log.w("Message couldn't be sent cause of [%s]: %s" % [
+					message_data.drop_reason.code, message_data.drop_reason.message,
+				])
 
 	return response.data
 
