@@ -1,7 +1,7 @@
 extends RefCounted
 
 
-## Technically deprecated by TwitchESChannelChatMessage but because it's one of the most used 
+## Technically deprecated by TwitchESChannelChatMessage but because it's one of the most used
 ## classes it will probably live until Twitcher 3.0
 class_name TwitchChatMessage
 
@@ -112,8 +112,8 @@ class Cheermote extends RefCounted:
 	var tier: int
 
 
-	func get_sprite_frames(_media_loader: TwitchMediaLoader, 
-			scale: StringName = TwitchCheermoteDefinition.SCALE_1, 
+	func get_sprite_frames(_media_loader: TwitchMediaLoader,
+			scale: StringName = TwitchCheermoteDefinition.SCALE_1,
 			theme: StringName = TwitchCheermoteDefinition.THEME_DARK,
 			type: StringName = TwitchCheermoteDefinition.TYPE_STATIC) -> SpriteFrames:
 		var cheermote_definition: TwitchCheermoteDefinition = TwitchCheermoteDefinition.new(prefix, str(tier))
@@ -149,9 +149,9 @@ class Emote extends RefCounted:
 	## Resolves the spriteframes from this emote. Check `format` for possible formats.
 	## Format: Defaults to animated when not available it uses static
 	## Scale: 1, 2, 3
-	func get_sprite_frames(_media_loader: TwitchMediaLoader, 
-			scale: int = TwitchEmoteDefinition.SCALE_1, 
-			theme: StringName = TwitchEmoteDefinition.THEME_DARK, 
+	func get_sprite_frames(_media_loader: TwitchMediaLoader,
+			scale: int = TwitchEmoteDefinition.SCALE_1,
+			theme: StringName = TwitchEmoteDefinition.THEME_DARK,
 			type: StringName = TwitchEmoteDefinition.TYPE_DEFAULT) -> SpriteFrames:
 		var definition: TwitchEmoteDefinition = TwitchEmoteDefinition.new(id)
 		definition.scale = scale
@@ -292,6 +292,8 @@ var source_broadcaster_user_login: String
 var source_message_id: String
 ## Optional. The list of chat badges for the chatter in the channel the message was sent from. Is null when the message happens in the same channel as the broadcaster. Is not null when in a shared chat session, and the action happens in the channel of a participant other than the broadcaster.
 var source_badges: Array[Badge] = []
+## Optional. Whether the notification is only sent to the source channel. Is null if the notification is not in a shared chat session.
+var is_source_only: bool
 
 
 ## Loads a chat message from Json decoded dictionary. TwitchService is optional in case images and badges should be load from the message.
@@ -337,6 +339,8 @@ static func from_json(d: Dictionary) -> TwitchChatMessage:
 	if d.has("source_badges") and d["source_badges"] != null:
 		for value in d["source_badges"]:
 			result.source_badges.append(Badge.from_json(value))
+	if d.has("is_source_only") and d["is_source_only"] != null:
+		result.is_source_only = d["is_source_only"]
 	return result
 
 
@@ -354,7 +358,7 @@ func get_badges(_media_loader: TwitchMediaLoader, scale: int = TwitchBadgeDefini
 func get_source_badges(_media_loader: TwitchMediaLoader, scale: int = TwitchBadgeDefinition.SCALE_1) -> Dictionary[TwitchBadgeDefinition, SpriteFrames]:
 	var definitions : Array[TwitchBadgeDefinition] = []
 	for badge in source_badges:
-		var badge_definition : TwitchBadgeDefinition = TwitchBadgeDefinition.new(badge.set_id, badge.id, scale, broadcaster_user_id)
+		var badge_definition : TwitchBadgeDefinition = TwitchBadgeDefinition.new(badge.set_id, badge.id, scale, source_broadcaster_user_id)
 		definitions.append(badge_definition)
 	var emotes : Dictionary[TwitchBadgeDefinition, SpriteFrames] = await _media_loader.get_badges(definitions)
 	return emotes
@@ -365,12 +369,12 @@ func get_color(default_color: String = "#AAAAAA") -> String:
 
 
 ## Preload all emojis in parallel to reduce loadtime
-func load_emotes_from_fragment(_media_loader: TwitchMediaLoader, 
+func load_emotes_from_fragment(_media_loader: TwitchMediaLoader,
 		scale: int = TwitchEmoteDefinition.SCALE_1,
-		theme: StringName = TwitchEmoteDefinition.THEME_DARK, 
+		theme: StringName = TwitchEmoteDefinition.THEME_DARK,
 		type: StringName = TwitchEmoteDefinition.TYPE_DEFAULT) -> Dictionary[TwitchEmoteDefinition, SpriteFrames]:
 	var emotes_to_load : Array[TwitchEmoteDefinition] = []
-	
+
 	for fragment : TwitchChatMessage.Fragment in message.fragments:
 		match fragment.type:
 			TwitchChatMessage.FragmentType.emote:

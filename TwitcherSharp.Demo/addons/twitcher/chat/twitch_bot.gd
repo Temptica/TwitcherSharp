@@ -1,6 +1,6 @@
 @icon("res://addons/twitcher/assets/chat-bot-icon.svg")
 @tool
-extends Node
+extends Twitcher
 
 ## Helper to send messages with a second bot user and the corrosponding bot badge.
 ## Take care that setup is needed that it actually works! The right scopes for the target channel
@@ -8,7 +8,7 @@ extends Node
 ## See also https://dev.twitch.tv/docs/api/reference/#send-chat-message
 class_name TwitchBot
 
-static var _log: TwitchLogger = TwitchLogger.new("TwitchBot")
+static var _log: TwitchLogger = TwitchLogger.new(&"TwitchBot")
 static var instance: TwitchBot
 
 const TWITCH_BOT_SCOPES = preload("res://addons/twitcher/chat/twitch_bot_scopes.tres")
@@ -119,7 +119,7 @@ func send_announcement(message: String, color: TwitchAnnouncementColor = TwitchA
 	var body: TwitchSendChatAnnouncement.Body = TwitchSendChatAnnouncement.Body.new()
 	body.color = color.value
 	body.message = message
-	body.source_only = for_source_only
+	body.for_source_only = for_source_only
 	_bot_api.send_chat_announcement(body, sender.id, broadcaster.id)
 
 

@@ -5,7 +5,7 @@ extends Twitcher
 ## Will load badges, icons and profile images
 class_name TwitchMediaLoader
 
-static var _log: TwitchLogger  = TwitchLogger.new("TwitchMediaLoader")
+static var _log: TwitchLogger  = TwitchLogger.new(&"TwitchMediaLoader")
 
 static var instance: TwitchMediaLoader
 
@@ -23,6 +23,13 @@ const FALLBACK_PROFILE = preload("res://addons/twitcher/assets/no_profile.png")
 @export var fallback_texture: Texture2D = FALLBACK_TEXTURE
 @export var fallback_profile: Texture2D = FALLBACK_PROFILE
 @export var image_cdn_host: String = "https://static-cdn.jtvnw.net"
+## How many images (emotes, badges, cheermotes, profiles) are downloaded at the same time.
+## Unlike API calls, image downloads are many small independent files and get noticeably
+## slow when they are fetched one after another. See [member BufferedHTTPClient.max_parallel_requests].
+@export var max_parallel_downloads: int = 8:
+	set(val):
+		max_parallel_downloads = val
+		if _client != null: _client.max_parallel_requests = val
 ## Will preload the whole badge and emote cache also to editor time (use it when you make a Editor Plugin with Twitch Support)
 @export var load_cache_in_editor: bool
 
@@ -51,6 +58,7 @@ var _client: BufferedHTTPClient
 func _ready() -> void:
 	_client = BufferedHTTPClient.new()
 	_client.name = "TwitchMediaLoaderClient"
+	_client.max_parallel_requests = max_parallel_downloads
 	add_child(_client)
 	_load_cache()
 	if api == null: api = TwitchAPI.instance
@@ -119,15 +127,16 @@ func get_emotes_by_definition(emote_definitions : Array[TwitchEmoteDefinition]) 
 	var requests: Dictionary[TwitchEmoteDefinition, BufferedHTTPClient.RequestData] = {}
 
 	for emote_definition: TwitchEmoteDefinition in emote_definitions:
+		# Before the paths are built: the type is part of the file name.
+		if not image_transformer.is_supporting_animation():
+			emote_definition.type_static()
+
 		var original_file_cache_path: String = _get_emote_cache_path(emote_definition)
 		var spriteframe_path: String = _get_emote_cache_path_spriteframe(emote_definition)
 		if ResourceLoader.has_cached(spriteframe_path):
 			_log.d("Use cached emote %s" % emote_definition)
 			response[emote_definition] = ResourceLoader.load(spriteframe_path)
 			continue
-
-		if not image_transformer.is_supporting_animation():
-			emote_definition.type_static()
 
 		if _requests_in_progress.has(original_file_cache_path): continue
 		_requests_in_progress.append(original_file_cache_path)
@@ -140,17 +149,35 @@ func get_emotes_by_definition(emote_definitions : Array[TwitchEmoteDefinition]) 
 		var spriteframe_path : String = _get_emote_cache_path_spriteframe(emote_definition)
 		var request : BufferedHTTPClient.RequestData = requests[emote_definition]
 		var sprite_frames : SpriteFrames = await _convert_response(request, original_file_cache_path, spriteframe_path)
+		# The transformers register the frames under different paths (the static one under the
+		# raw image path), so register them where the cache lookup above looks. Only when the
+		# conversion was saved: a failed one should be tried again next time.
+		if FileAccess.file_exists(spriteframe_path):
+			sprite_frames.take_over_path(spriteframe_path)
 		response[emote_definition] = sprite_frames
 		_cached_images.append(sprite_frames)
 		_requests_in_progress.erase(original_file_cache_path)
 		emoji_loaded.emit(emote_definition)
 
 	for emote_definition: TwitchEmoteDefinition in emote_definitions:
-		if not response.has(emote_definition):
-			var cache : String = _get_emote_cache_path_spriteframe(emote_definition)
-			response[emote_definition] = ResourceLoader.load(cache)
+		if response.has(emote_definition): continue
+		var original_file_cache_path : String = _get_emote_cache_path(emote_definition)
+		var spriteframe_path : String = _get_emote_cache_path_spriteframe(emote_definition)
+		# Another call is still downloading this emote: its file is not written yet.
+		while _requests_in_progress.has(original_file_cache_path):
+			await emoji_loaded
+		response[emote_definition] = _get_loaded_emote(spriteframe_path)
 
 	return response
+
+
+## Returns an emote another request has loaded, or the fallback when that request failed.
+func _get_loaded_emote(spriteframe_path: String) -> SpriteFrames:
+	if ResourceLoader.has_cached(spriteframe_path) or FileAccess.file_exists(spriteframe_path):
+		return ResourceLoader.load(spriteframe_path)
+	var frames : SpriteFrames = SpriteFrames.new()
+	frames.add_frame(&"default", fallback_texture)
+	return frames
 
 
 ## Returns the path where the raw emoji should be cached
